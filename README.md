@@ -69,8 +69,9 @@ Sequence-диаграмма находится в [docs/sequence-diagram.md](doc
 
 ```bash
 .venv/bin/market-archiver \
-  --sink minio \
   --minio-endpoint localhost:9000 \
+  --minio-access-key "$MINIO_ROOT_USER" \
+  --minio-secret-key "$MINIO_ROOT_PASSWORD" \
   --minio-bucket market-raw \
   --bootstrap-servers localhost:9092 \
   --flush-interval-seconds 60 \
@@ -86,7 +87,7 @@ date=2026-11-22/hour=14/part-<batch-hash>.parquet
 ## Локальная инфраструктура
 
 ```bash
-docker compose up -d --build kafka minio bybit-collector okx-collector
+docker compose up -d --build kafka minio market-archiver bybit-collector okx-collector
 ```
 
 Kafka доступен на `localhost:9092`. Внутри Compose collectors подключаются к Kafka по адресу `kafka:29092`. MinIO API доступен на `http://localhost:9000`, web-консоль — на `http://localhost:9001`.
@@ -119,19 +120,31 @@ dbt test
 
 Raw ClickHouse хранится 7 дней. MinIO остаётся долговременным raw-архивом.
 
+## Airflow
+
+Airflow запускается в Compose через CeleryExecutor и выполняет DAG `crypto_market_hourly` каждые 5 минут.
+
+```bash
+docker compose up -d airflow-postgres airflow-redis
+docker compose up airflow-init
+docker compose up -d airflow-webserver airflow-scheduler airflow-worker
+```
+
+Airflow UI доступен на `http://localhost:8080`. Worker содержит команды `market-gap-retry`, `market-reconcile` и `dbt`.
+
 Проверить согласованность новых raw-объектов:
 
 ```bash
 .venv/bin/market-reconcile \
   --minio-endpoint localhost:9000 \
+  --minio-access-key "$MINIO_ROOT_USER" \
+  --minio-secret-key "$MINIO_ROOT_PASSWORD" \
   --minio-bucket market-raw \
   --clickhouse-host localhost \
   --clickhouse-port 8123 \
   --clickhouse-user pipeline \
-  --clickhouse-password pipeline
+  --clickhouse-password "$CLICKHOUSE_PASSWORD"
 ```
-
-Результаты сверки записываются в `ops.raw_reconciliation`. Старые Parquet без manifest в проверку не входят.
 
 ## Тесты
 

@@ -10,3 +10,6 @@ data/
 .DS_Store
 analytics/target/
 analytics/logs/
+airflow/logs/
+.env.*
+!.env.example

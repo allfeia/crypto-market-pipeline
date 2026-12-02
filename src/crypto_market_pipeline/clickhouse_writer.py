@@ -7,7 +7,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
-from aiokafka import AIOKafkaConsumer
+from aiokafka import AIOKafkaConsumer, TopicPartition
 
 from .models import NormalizedEvent
 
@@ -67,6 +67,7 @@ class ClickHouseRawWriter:
         flush_interval_seconds: float,
     ) -> None:
         self.consumer = consumer
+        self.processed_offsets: dict[TopicPartition, int] = {}
         self.client = client
         self.flush_rows = flush_rows
         self.flush_interval_seconds = flush_interval_seconds
@@ -82,7 +83,8 @@ class ClickHouseRawWriter:
             rows,
             column_names=list(COLUMNS),
         )
-        await self.consumer.commit()
+        await self.consumer.commit(self.processed_offsets)
+        self.processed_offsets.clear()
         self.rows = []
         logger.info("Inserted %s raw event(s) into ClickHouse", len(rows))
 
@@ -109,7 +111,9 @@ class ClickHouseRawWriter:
                 event = self.parse_event(message.value)
                 if event is None:
                     continue
+                partition = TopicPartition(message.topic, message.partition)
                 self.rows.append(event_to_row(event))
+                self.processed_offsets[partition] = message.offset + 1
                 if len(self.rows) >= self.flush_rows:
                     await self.flush_and_commit()
         finally:

@@ -95,8 +95,8 @@ def build_parser(exchange: str | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--kafka-client-id", default=None)
     parser.add_argument("--coverage-clickhouse-host", default=None)
     parser.add_argument("--coverage-clickhouse-port", type=int, default=8123)
-    parser.add_argument("--coverage-clickhouse-user", default="pipeline")
-    parser.add_argument("--coverage-clickhouse-password", default="pipeline")
+    parser.add_argument("--coverage-clickhouse-user", default="")
+    parser.add_argument("--coverage-clickhouse-password", default="")
     return parser
 
 

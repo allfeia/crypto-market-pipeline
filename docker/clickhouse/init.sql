@@ -2,6 +2,14 @@ CREATE DATABASE IF NOT EXISTS raw;
 CREATE DATABASE IF NOT EXISTS analytics;
 CREATE DATABASE IF NOT EXISTS ops;
 
+CREATE TABLE IF NOT EXISTS ops.dbt_watermarks
+(
+    watermark DateTime64(3, 'UTC'),
+    recorded_at DateTime64(3, 'UTC')
+)
+ENGINE = MergeTree
+ORDER BY recorded_at;
+
 CREATE TABLE IF NOT EXISTS raw.market_events
 (
     event_id UUID,

@@ -44,7 +44,7 @@
 - [x] OKX backfill поддерживает pagination через `history-trades`.
 - [x] Bybit backfill читает официальный daily public archive для завершённых UTC-дней.
 - [x] Полное покрытие не маскируется под успех: ведётся `ops.trade_gap_coverage` со статусами `STARTED`, `RECOVERED`, `PARTIAL`, `UNRECOVERED`.
-- [ ] Airflow повторно обрабатывает `PARTIAL` gaps после публикации отложенного Bybit archive.
+- [x] Airflow повторно обрабатывает `PARTIAL` gaps после публикации отложенного Bybit archive.
 - [ ] Проверяется непрерывность sequence стакана.
 - [ ] При gap выполняется повторный snapshot.
 
@@ -55,7 +55,7 @@
 - [x] dbt-тесты проверяют not-null и unique для текущих аналитических моделей.
 - [x] dbt-тесты сверяют свечи с trades каждой биржи и spread между биржами.
 - [x] ClickHouse разделяет raw-таблицы и подготовленные analytics-витрины.
-- [ ] Airflow запускает dbt, тесты и reconciliation по расписанию.
+- [x] Airflow запускает dbt, тесты и reconciliation по расписанию.
 - [ ] Telegram получает только подтверждённые alert-события.
 
 ## Definition of done
@@ -74,5 +74,5 @@
 - [x] Добавить manifest-файлы для полной сверки MinIO и ClickHouse.
 - [x] Добавить служебную таблицу результатов сверки.
 - [x] Сверка сравнивает count, unique `event_id` и digest после дедупликации ClickHouse raw.
-- [ ] Запускать reconciliation по расписанию через Airflow.
+- [x] Запускать reconciliation по расписанию через Airflow.
 - [ ] Добавить recovery отсутствующих событий из MinIO.

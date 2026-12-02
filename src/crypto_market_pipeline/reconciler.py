@@ -245,14 +245,14 @@ def insert_results(client: Any, results: list[ReconciliationResult]) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Reconcile MinIO raw manifests with ClickHouse raw")
     parser.add_argument("--minio-endpoint", default="localhost:9000")
-    parser.add_argument("--minio-access-key", default="minioadmin")
-    parser.add_argument("--minio-secret-key", default="minioadmin")
+    parser.add_argument("--minio-access-key", default="")
+    parser.add_argument("--minio-secret-key", default="")
     parser.add_argument("--minio-bucket", default="market-raw")
     parser.add_argument("--minio-secure", action="store_true")
     parser.add_argument("--clickhouse-host", default="localhost")
     parser.add_argument("--clickhouse-port", type=int, default=8123)
-    parser.add_argument("--clickhouse-user", default="pipeline")
-    parser.add_argument("--clickhouse-password", default="pipeline")
+    parser.add_argument("--clickhouse-user", default="")
+    parser.add_argument("--clickhouse-password", default="")
     return parser
 
 
