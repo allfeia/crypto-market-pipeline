@@ -13,7 +13,8 @@ with latest as (
         max(ingest_time) as latest_ingest_time,
         argMax(payload_json, ingest_time) as payload_json
     from {{ source('raw', 'market_events') }} as source_events
-    where source_events.ingest_time <= (select cutoff_ingest_time from latest)
+    where source_events.ingest_time <= {{ raw_watermark() }}
+      and source_events.ingest_time <= (select cutoff_ingest_time from latest)
     group by event_id
 ), raw_window as (
     select

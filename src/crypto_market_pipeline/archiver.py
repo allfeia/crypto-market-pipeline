@@ -6,7 +6,7 @@ import json
 import logging
 from typing import Any
 
-from aiokafka import AIOKafkaConsumer
+from aiokafka import AIOKafkaConsumer, TopicPartition
 
 from .archive import ArchiveSink, HourlyArchive, MinioParquetSink
 from .models import NormalizedEvent
@@ -37,13 +37,15 @@ class KafkaArchiveConsumer:
         flush_interval_seconds: float,
     ) -> None:
         self.consumer = consumer
+        self.processed_offsets: dict[TopicPartition, int] = {}
         self.archive = archive
         self.flush_rows = flush_rows
         self.flush_interval_seconds = flush_interval_seconds
 
     async def _flush_and_commit(self) -> int:
         written = await asyncio.to_thread(self.archive.flush)
-        await self.consumer.commit()
+        await self.consumer.commit(self.processed_offsets)
+        self.processed_offsets.clear()
         return written
 
     async def run(self) -> None:
@@ -72,10 +74,12 @@ class KafkaArchiveConsumer:
                 event = self._parse_event(message.value)
                 if event is None:
                     continue
-                if self.archive.add(event):
-                    if self.archive.pending_rows >= self.flush_rows:
-                        written = await self._flush_and_commit()
-                        logger.info("Archived %s event(s) after row limit", written)
+                partition = TopicPartition(message.topic, message.partition)
+                self.archive.add(event)
+                self.processed_offsets[partition] = message.offset + 1
+                if self.archive.pending_rows >= self.flush_rows:
+                    written = await self._flush_and_commit()
+                    logger.info("Archived %s event(s) after row limit", written)
         finally:
             message_task.cancel()
             timer_task.cancel()
@@ -129,12 +133,11 @@ async def consume(args: argparse.Namespace, sink: ArchiveSink) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Archive Kafka market events as hourly Parquet")
-    parser.add_argument("--sink", choices=("minio",), default="minio")
     parser.add_argument("--bootstrap-servers", default="localhost:9092")
     parser.add_argument("--group-id", default="market-raw-archiver")
     parser.add_argument("--minio-endpoint", default="localhost:9000")
-    parser.add_argument("--minio-access-key", default="minioadmin")
-    parser.add_argument("--minio-secret-key", default="minioadmin")
+    parser.add_argument("--minio-access-key", default="")
+    parser.add_argument("--minio-secret-key", default="")
     parser.add_argument("--minio-bucket", default="market-raw")
     parser.add_argument("--flush-rows", type=positive_int, default=10000)
     parser.add_argument("--flush-interval-seconds", type=positive_float, default=60.0)

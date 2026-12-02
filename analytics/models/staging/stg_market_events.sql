@@ -12,6 +12,7 @@ with deduplicated as (
         max(ingest_time) as latest_ingest_time,
         argMax(payload_json, ingest_time) as payload_json
     from {{ source('raw', 'market_events') }}
+    where ingest_time <= {{ raw_watermark() }}
     group by event_id
 )
 
