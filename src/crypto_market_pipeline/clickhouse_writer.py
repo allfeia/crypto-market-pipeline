@@ -9,6 +9,7 @@ from typing import Any
 
 from aiokafka import AIOKafkaConsumer, TopicPartition
 
+from .raw_messages import DeadLetterPublisher, parse_event
 from .models import NormalizedEvent
 
 logger = logging.getLogger(__name__)
@@ -65,8 +66,10 @@ class ClickHouseRawWriter:
         client: Any,
         flush_rows: int,
         flush_interval_seconds: float,
+        dead_letters: DeadLetterPublisher,
     ) -> None:
         self.consumer = consumer
+        self.dead_letters = dead_letters
         self.processed_offsets: dict[TopicPartition, int] = {}
         self.client = client
         self.flush_rows = flush_rows
@@ -74,15 +77,13 @@ class ClickHouseRawWriter:
         self.rows: list[tuple[Any, ...]] = []
 
     async def flush_and_commit(self) -> None:
-        if not self.rows:
+        if not self.processed_offsets:
             return
         rows = self.rows
-        await asyncio.to_thread(
-            self.client.insert,
-            "raw.market_events",
-            rows,
-            column_names=list(COLUMNS),
-        )
+        if rows:
+            await asyncio.to_thread(
+                self.client.insert, "raw.market_events", rows, column_names=list(COLUMNS),
+            )
         await self.consumer.commit(self.processed_offsets)
         self.processed_offsets.clear()
         self.rows = []
@@ -108,11 +109,13 @@ class ClickHouseRawWriter:
 
                 message = message_task.result()
                 message_task = asyncio.create_task(self.consumer.getone())
-                event = self.parse_event(message.value)
-                if event is None:
-                    continue
                 partition = TopicPartition(message.topic, message.partition)
-                self.rows.append(event_to_row(event))
+                try:
+                    event = parse_event(message.value)
+                except (TypeError, ValueError) as error:
+                    await self.dead_letters.publish(message, error)
+                else:
+                    self.rows.append(event_to_row(event))
                 self.processed_offsets[partition] = message.offset + 1
                 if len(self.rows) >= self.flush_rows:
                     await self.flush_and_commit()
@@ -123,28 +126,6 @@ class ClickHouseRawWriter:
             await self.flush_and_commit()
             await self.consumer.stop()
 
-    @staticmethod
-    def parse_event(value: bytes) -> NormalizedEvent | None:
-        try:
-            data: dict[str, Any] = json.loads(value)
-            required = {
-                "event_id",
-                "exchange",
-                "market_type",
-                "symbol",
-                "event_type",
-                "exchange_event_id",
-                "event_time",
-                "ingest_time",
-                "payload",
-            }
-            if not required.issubset(data):
-                logger.warning("Skipping event with missing fields: %s", required - data.keys())
-                return None
-            return NormalizedEvent(**data)
-        except (json.JSONDecodeError, TypeError, ValueError) as error:
-            logger.warning("Skipping invalid Kafka event: %s", error)
-            return None
 
 
 async def consume(args: argparse.Namespace) -> None:
@@ -167,13 +148,17 @@ async def consume(args: argparse.Namespace) -> None:
         auto_offset_reset="earliest",
         value_deserializer=lambda value: value,
     )
-    await ClickHouseRawWriter(
-        consumer,
-        client,
-        args.flush_rows,
-        args.flush_interval_seconds,
-    ).run()
-    await asyncio.to_thread(client.close)
+    dead_letters = DeadLetterPublisher(args.bootstrap_servers, args.group_id)
+    try:
+        await dead_letters.producer.start()
+        await ClickHouseRawWriter(
+            consumer, client, args.flush_rows, args.flush_interval_seconds, dead_letters,
+        ).run()
+    finally:
+        try:
+            await dead_letters.producer.stop()
+        finally:
+            await asyncio.to_thread(client.close)
 
 
 def build_parser() -> argparse.ArgumentParser:
