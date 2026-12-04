@@ -28,13 +28,22 @@ services:
   kafka-init:
     image: apache/kafka:4.0.1
     entrypoint: ["/bin/sh", "-c"]
+    environment:
+      KAFKA_RETENTION_MS: ${KAFKA_RETENTION_MS:-86400000}
+      KAFKA_RETENTION_BYTES: ${KAFKA_RETENTION_BYTES:-536870912}
     command:
       - |
-        until /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list >/dev/null 2>&1; do
-          sleep 2
+        set -eu
+        for topic in market.trades market.orderbook; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic "$$topic" --partitions 3 --replication-factor 1
+          if [ "$${APPLY_KAFKA_RETENTION:-0}" = 1 ]; then
+            /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:29092 --entity-type topics --entity-name "$$topic" --alter \
+              --add-config "cleanup.policy=delete,retention.ms=$$KAFKA_RETENTION_MS,retention.bytes=$$KAFKA_RETENTION_BYTES,segment.ms=3600000,segment.bytes=67108864"
+          fi
         done
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic market.trades --partitions 3 --replication-factor 1
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic market.orderbook --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic market.invalid-events --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:29092 --entity-type topics --entity-name market.invalid-events --alter \
+          --add-config 'cleanup.policy=[compact,delete],retention.ms=604800000,retention.bytes=134217728,max.message.bytes=2097152'
     depends_on:
       kafka:
         condition: service_healthy
@@ -110,6 +119,23 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  minio-retention:
+    profiles: ["maintenance"]
+    build:
+      context: .
+    command: ["python", "/maintenance/configure_retention.py"]
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_BUCKET: market-raw
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+      MINIO_RAW_RETENTION_DAYS: ${MINIO_RAW_RETENTION_DAYS:-14}
+    volumes:
+      - ./docker/minio/configure_retention.py:/maintenance/configure_retention.py:ro
+    depends_on:
+      minio:
+        condition: service_healthy
 
   market-archiver:
     build:

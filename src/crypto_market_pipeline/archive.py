@@ -3,10 +3,10 @@ from __future__ import annotations
 import io
 import json
 import hashlib
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Protocol, Callable
 
 import pyarrow as pa
 import pyarrow.parquet as parquet
@@ -59,14 +59,49 @@ def rows_to_parquet(rows: list[dict[str, Any]]) -> bytes:
 
 
 class MinioParquetSink:
-    def __init__(self, endpoint: str, access_key: str, secret_key: str, bucket: str, secure: bool = False) -> None:
+    def __init__(
+        self, endpoint: str, access_key: str, secret_key: str, bucket: str,
+        secure: bool = False, *, create_bucket: bool = True,
+    ) -> None:
         from minio import Minio
 
         host = endpoint.removeprefix("http://").removeprefix("https://")
         self.client = Minio(host, access_key=access_key, secret_key=secret_key, secure=secure)
         self.bucket = bucket
-        if not self.client.bucket_exists(bucket):
+        self._archived_ids: OrderedDict[str, set[str]] = OrderedDict()
+        if create_bucket and not self.client.bucket_exists(bucket):
             self.client.make_bucket(bucket)
+
+    def read_part(self, key: str, columns: list[str] | None = None) -> pa.Table:
+        response = self.client.get_object(self.bucket, key)
+        try:
+            return parquet.read_table(io.BytesIO(response.read()), columns=columns)
+        finally:
+            response.close()
+            response.release_conn()
+
+    def archived_ids(self, partition: HourPartition) -> set[str]:
+        prefix = partition.prefix
+        if prefix not in self._archived_ids:
+            keys = {
+                item.object_name
+                for item in self.client.list_objects(self.bucket, prefix=f"{prefix}/part-", recursive=True)
+            }
+            ids: set[str] = set()
+            for key in sorted(keys):
+                if not key.endswith(".parquet"):
+                    continue
+                if manifest_key(key) not in keys:
+                    rows = self.read_part(key).to_pylist()
+                    self._write_manifest(key, rows)
+                    ids.update(row["event_id"] for row in rows)
+                else:
+                    ids.update(self.read_part(key, ["event_id"])["event_id"].to_pylist())
+            self._archived_ids[prefix] = ids
+            if len(self._archived_ids) > 4:
+                self._archived_ids.popitem(last=False)
+        self._archived_ids.move_to_end(prefix)
+        return self._archived_ids[prefix]
 
     def write_part(self, object_key: str, rows: list[dict[str, Any]]) -> None:
         payload = rows_to_parquet(rows)
@@ -77,6 +112,12 @@ class MinioParquetSink:
             length=len(payload),
             content_type="application/vnd.apache.parquet",
         )
+        self._write_manifest(object_key, rows)
+        prefix = object_key.rsplit("/", 1)[0]
+        if prefix in self._archived_ids:
+            self._archived_ids[prefix].update(row["event_id"] for row in rows)
+
+    def _write_manifest(self, object_key: str, rows: list[dict[str, Any]]) -> None:
         manifest = manifest_bytes(object_key, rows)
         self.client.put_object(
             self.bucket,
@@ -88,8 +129,13 @@ class MinioParquetSink:
 
 
 class HourlyArchive:
-    def __init__(self, sink: ArchiveSink) -> None:
+    def __init__(
+        self,
+        sink: ArchiveSink,
+        archived_ids: Callable[[HourPartition], set[str]] | None = None,
+    ) -> None:
         self.sink = sink
+        self.archived_ids = archived_ids
         self._batches: dict[HourPartition, list[dict[str, Any]]] = defaultdict(list)
         self._seen_event_ids: set[str] = set()
 
@@ -101,8 +147,12 @@ class HourlyArchive:
         if event.event_id in self._seen_event_ids:
             return False
 
+        partition = event_partition(event)
+        if self.archived_ids is not None and event.event_id in self.archived_ids(partition):
+            return False
+
         self._seen_event_ids.add(event.event_id)
-        self._batches[event_partition(event)].append(event_to_row(event))
+        self._batches[partition].append(event_to_row(event))
         return True
 
     @staticmethod

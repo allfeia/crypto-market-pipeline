@@ -74,3 +74,44 @@ def test_hourly_archive_uses_stable_part_name_for_same_batch() -> None:
     second.flush()
 
     assert set(first_sink.parts) == set(second_sink.parts)
+
+
+def test_minio_archive_recovers_manifest_and_deduplicates_after_restart() -> None:
+    import io
+    from collections import OrderedDict
+    from types import SimpleNamespace
+
+    from crypto_market_pipeline.archive import MinioParquetSink
+
+    objects = {}
+
+    class MemoryMinio:
+        def list_objects(self, bucket, prefix, recursive):
+            return [SimpleNamespace(object_name=key) for key in objects if key.startswith(prefix)]
+
+        def put_object(self, bucket, key, data, **kwargs):
+            objects[key] = data.read()
+
+        def get_object(self, bucket, key):
+            response = io.BytesIO(objects[key])
+            response.release_conn = lambda: None
+            return response
+
+    def new_archive():
+        sink = MinioParquetSink.__new__(MinioParquetSink)
+        sink.client = MemoryMinio()
+        sink.bucket = "market-raw"
+        sink._archived_ids = OrderedDict()
+        return HourlyArchive(sink, sink.archived_ids)
+
+    event = make_event()
+    archive = new_archive()
+    assert archive.add(event)
+    assert archive.flush() == 1
+    assert not archive.add(event)
+    manifest = next(key for key in objects if key.endswith(".manifest.json"))
+    del objects[manifest]
+
+    assert not new_archive().add(event)
+    assert manifest in objects
+    assert sum(key.endswith(".parquet") for key in objects) == 1

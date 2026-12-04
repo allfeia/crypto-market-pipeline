@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import logging
-from typing import Any
 
 from aiokafka import AIOKafkaConsumer, TopicPartition
 
 from .archive import ArchiveSink, HourlyArchive, MinioParquetSink
-from .models import NormalizedEvent
+from .raw_messages import DeadLetterPublisher, parse_event
+
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +34,10 @@ class KafkaArchiveConsumer:
         archive: HourlyArchive,
         flush_rows: int,
         flush_interval_seconds: float,
+        dead_letters: DeadLetterPublisher,
     ) -> None:
         self.consumer = consumer
+        self.dead_letters = dead_letters
         self.processed_offsets: dict[TopicPartition, int] = {}
         self.archive = archive
         self.flush_rows = flush_rows
@@ -60,7 +61,7 @@ class KafkaArchiveConsumer:
                 )
 
                 if timer_task in done:
-                    if self.archive.pending_rows:
+                    if self.processed_offsets:
                         written = await self._flush_and_commit()
                         logger.info("Archived %s event(s) on periodic timer", written)
                     timer_task = asyncio.create_task(asyncio.sleep(self.flush_interval_seconds))
@@ -71,11 +72,13 @@ class KafkaArchiveConsumer:
                 message = message_task.result()
                 message_task = asyncio.create_task(self.consumer.getone())
 
-                event = self._parse_event(message.value)
-                if event is None:
-                    continue
                 partition = TopicPartition(message.topic, message.partition)
-                self.archive.add(event)
+                try:
+                    event = parse_event(message.value)
+                except (TypeError, ValueError) as error:
+                    await self.dead_letters.publish(message, error)
+                else:
+                    await asyncio.to_thread(self.archive.add, event)
                 self.processed_offsets[partition] = message.offset + 1
                 if self.archive.pending_rows >= self.flush_rows:
                     written = await self._flush_and_commit()
@@ -84,36 +87,15 @@ class KafkaArchiveConsumer:
             message_task.cancel()
             timer_task.cancel()
             await asyncio.gather(message_task, timer_task, return_exceptions=True)
-            if self.archive.pending_rows:
+            if self.processed_offsets:
                 written = await self._flush_and_commit()
                 logger.info("Archived %s event(s) before shutdown", written)
             await self.consumer.stop()
 
-    @staticmethod
-    def _parse_event(value: bytes) -> NormalizedEvent | None:
-        try:
-            data: dict[str, Any] = json.loads(value)
-            required = {
-                "event_id",
-                "exchange",
-                "market_type",
-                "symbol",
-                "event_type",
-                "exchange_event_id",
-                "event_time",
-                "ingest_time",
-                "payload",
-            }
-            if not required.issubset(data):
-                logger.warning("Skipping event with missing fields: %s", required - data.keys())
-                return None
-            return NormalizedEvent(**data)
-        except (json.JSONDecodeError, TypeError, ValueError) as error:
-            logger.warning("Skipping invalid Kafka event: %s", error)
-            return None
 
 
 async def consume(args: argparse.Namespace, sink: ArchiveSink) -> None:
+    archive = HourlyArchive(sink, sink.archived_ids if isinstance(sink, MinioParquetSink) else None)
     consumer = AIOKafkaConsumer(
         "market.trades",
         "market.orderbook",
@@ -123,12 +105,14 @@ async def consume(args: argparse.Namespace, sink: ArchiveSink) -> None:
         auto_offset_reset="earliest",
         value_deserializer=lambda value: value,
     )
-    await KafkaArchiveConsumer(
-        consumer,
-        HourlyArchive(sink),
-        args.flush_rows,
-        args.flush_interval_seconds,
-    ).run()
+    dead_letters = DeadLetterPublisher(args.bootstrap_servers, args.group_id)
+    try:
+        await dead_letters.producer.start()
+        await KafkaArchiveConsumer(
+            consumer, archive, args.flush_rows, args.flush_interval_seconds, dead_letters,
+        ).run()
+    finally:
+        await dead_letters.producer.stop()
 
 
 def build_parser() -> argparse.ArgumentParser:
